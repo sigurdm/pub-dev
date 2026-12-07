@@ -20,6 +20,7 @@ import '../account/consent_backend.dart';
 import '../audit/backend.dart';
 import '../audit/models.dart';
 import '../frontend/request_context.dart';
+import '../package/models.dart';
 import '../service/email/email_templates.dart';
 import '../shared/datastore.dart';
 import '../shared/exceptions.dart';
@@ -530,7 +531,7 @@ class PublisherBackend {
     required String? userEmail,
     required AuditLogRecord auditLogRecord,
   }) async {
-    final now = clock.now().toUtc();
+    final now = auditLogRecord.created ?? clock.now().toUtc();
     final created = await _writeSqlFirst(publisherId, (db) async {
       final p = await db.publishers.byKey(publisherId).fetch();
       if (p != null) {
@@ -935,6 +936,142 @@ class PublisherBackend {
     });
     await purgePublisherCache(publisherId);
     await purgeAccountCache(userId: userId);
+  }
+
+  /// Lists packages owned by [publisherId] (including unlisted, discontinued,
+  /// moderated, and admin-deleted packages), ordered by package name and capped
+  /// at [limit].
+  ///
+  /// The [limit] must be between 1 and 1000.
+  /// Returns `hasMore: true` when [publisherId] owns more than [limit]
+  /// packages.
+  Future<({List<PackageRow> packages, bool hasMore})> listPackagesForPublisher(
+    String publisherId, {
+    int limit = 20,
+  }) async {
+    checkPublisherIdParam(publisherId);
+    RangeError.checkValueInInterval(limit, 1, 1000, 'limit');
+    final results = await primaryDatabase.withRetry(
+      (db) => db.packages
+          .where((p) => p.publisherId.equalsValue(publisherId))
+          .orderBy((p) => [(p.name, Order.ascending)])
+          .limit(limit + 1)
+          .fetch(),
+    );
+    final hasMore = results.length > limit;
+    final packages = hasMore ? results.sublist(0, limit) : results;
+    return (packages: packages, hasMore: hasMore);
+  }
+
+  /// Deletes an empty publisher and all of its member rows (and mirrors the
+  /// deletion to Datastore).
+  ///
+  /// When [allowUnlisted] is `false`, throws [ModeratedException] or
+  /// [NotFoundException] if the publisher is moderated or abandoned.
+  /// When [onHasPackages] is provided, it is invoked with the list of owned
+  /// package names instead of throwing [ConflictException.publisherHasPackages].
+  ///
+  /// Returns the number of deleted members, or `null` if the publisher did not
+  /// exist.
+  Future<int?> deleteEmptyPublisher(
+    String publisherId, {
+    bool allowUnlisted = false,
+    AuditLogRecord? auditLogRecord,
+    String? actingUserId,
+    Never Function(List<String> packageNames)? onHasPackages,
+  }) async {
+    checkPublisherIdParam(publisherId);
+    // Also check Datastore in case a package transfer committed to Datastore
+    // and has not finished mirroring to SQL yet.
+    final dsQuery = _db.query<Package>()..filter('publisherId =', publisherId);
+    if (onHasPackages == null) {
+      dsQuery.limit(1);
+    }
+    final dsPackages = await dsQuery.run().toList();
+    if (dsPackages.isNotEmpty) {
+      if (onHasPackages != null) {
+        onHasPackages(dsPackages.map((e) => e.name!).toList()..sort());
+      }
+      throw ConflictException.publisherHasPackages(publisherId);
+    }
+
+    final memberIds = await _writeSqlFirst(publisherId, (db) async {
+      final publisher = await db.publishers.byKey(publisherId).fetch();
+      if (publisher == null) {
+        return null;
+      }
+      if (!allowUnlisted) {
+        if (publisher.isModerated) {
+          throw ModeratedException.publisher(publisherId);
+        }
+        if (publisher.isAbandoned) {
+          throw NotFoundException('Publisher $publisherId does not exists.');
+        }
+      }
+      final sqlPackagesQuery = db.packages
+          .where((p) => p.publisherId.equalsValue(publisherId))
+          .orderBy((p) => [(p.name, Order.ascending)])
+          .select((p) => (p.name,));
+      final packageNames = onHasPackages == null
+          ? await sqlPackagesQuery.limit(1).fetch()
+          : await sqlPackagesQuery.fetch();
+      if (packageNames.isNotEmpty) {
+        if (onHasPackages != null) {
+          onHasPackages(packageNames);
+        }
+        throw ConflictException.publisherHasPackages(publisherId);
+      }
+      final memberIds =
+          (await db.publisherMembers
+                  .where((m) => m.publisherId.equalsValue(publisherId))
+                  .select((m) => (m.userId,))
+                  .fetch())
+              .toList();
+      // members are removed by the foreign key cascade
+      await db.publishers.delete(publisherId).execute();
+      if (auditLogRecord != null) {
+        auditLogRecord.users = {
+          ...memberIds,
+          if (actingUserId != null) actingUserId,
+        }.toList();
+        await auditBackend.upsertIntoSql(db, auditLogRecord);
+      }
+      return memberIds;
+    });
+
+    await purgePublisherCache(publisherId);
+    await cache.allPublishersPage().purge();
+    for (final userId in {
+      ...?memberIds,
+      if (actingUserId != null) actingUserId,
+    }) {
+      await purgeAccountCache(userId: userId);
+    }
+    return memberIds?.length;
+  }
+
+  /// Deletes an empty publisher.
+  ///
+  /// Handles: `DELETE /api/publishers/<publisherId>`
+  Future<void> handleDeletePublisher(String publisherId) async {
+    checkPublisherIdParam(publisherId);
+    final authenticatedUser = await requireAuthenticatedWebUser();
+    final user = authenticatedUser.user;
+    await requirePublisherAdmin(publisherId, user.userId);
+
+    final auditLogRecord = await AuditLogRecord.publisherDeleted(
+      publisherId: publisherId,
+      activeUserId: user.userId,
+      activeUserEmail: user.email,
+      // Populated inside deleteEmptyPublisher's transaction from the live
+      // PublisherMember set so concurrent membership changes are captured.
+      memberIds: const [],
+    );
+    await deleteEmptyPublisher(
+      publisherId,
+      auditLogRecord: auditLogRecord,
+      actingUserId: user.userId,
+    );
   }
 
   /// A callback from consent backend, when a consent is granted.

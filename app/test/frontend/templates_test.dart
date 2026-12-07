@@ -807,9 +807,13 @@ void main() {
         final members = await publisherBackend.listPublisherMembers(
           'example.com',
         );
+        final (:packages, :hasMore) = await publisherBackend
+            .listPackagesForPublisher('example.com');
         final html = renderPublisherAdminPage(
           publisher: publisher,
           members: members,
+          packages: packages,
+          hasMorePackages: hasMore,
         );
         expectGoldenFile(
           html,

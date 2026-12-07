@@ -18,6 +18,7 @@ import 'package:pub_dev/fake/backend/fake_email_sender.dart';
 import 'package:pub_dev/frontend/handlers/pubapi.client.dart';
 import 'package:pub_dev/publisher/backend.dart';
 import 'package:pub_dev/publisher/models.dart';
+import 'package:pub_dev/tool/test_profile/models.dart';
 import 'package:test/test.dart';
 import 'package:typed_sql/typed_sql.dart' hide Query;
 
@@ -971,6 +972,242 @@ void main() {
               '`admin@pub.dev` removed `other@pub.dev` from publisher `example.com`.',
             ),
           );
+        },
+      );
+    });
+
+    group('Delete publisher', () {
+      _testAdminAuthIssues((client) async {
+        return await client.deletePublisher('example.com');
+      });
+
+      _testNoPublisher((client) async {
+        return await client.deletePublisher('no-domain.net');
+      });
+
+      testWithProfile(
+        'Cannot delete publisher with packages',
+        fn: () async {
+          final client = await createFakeAuthPubApiClient(
+            email: adminAtPubDevEmail,
+          );
+          final rs = client.deletePublisher('example.com');
+          await expectApiException(
+            rs,
+            status: 409,
+            code: 'RequestConflict',
+            message:
+                'Publisher `example.com` cannot be deleted because it owns packages.',
+          );
+          expect(
+            await publisherBackend.lookupPublisher('example.com'),
+            isNotNull,
+          );
+        },
+      );
+
+      testWithProfile(
+        'OK: delete empty publisher',
+        testProfile: TestProfile(
+          generatedPackages: [],
+          publishers: [
+            TestPublisher(
+              name: 'verified.com',
+              members: [TestMember(email: 'admin@pub.dev', role: 'admin')],
+            ),
+          ],
+          defaultUser: 'admin@pub.dev',
+        ),
+        fn: () async {
+          final adminUser = await accountBackend.lookupUserByEmail(
+            'admin@pub.dev',
+          );
+          final otherUser = await withFakeAuthRequestContext(
+            'other@pub.dev',
+            () => requireAuthenticatedWebUser(),
+          );
+          await setPublisherMemberRole(
+            'verified.com',
+            otherUser.userId,
+            'admin',
+          );
+
+          // Prime caches before deletion.
+          expect(
+            (await publisherBackend.listPublishers()).publishers!.map(
+              (p) => p.publisherId,
+            ),
+            contains('verified.com'),
+          );
+          expect(
+            (await publisherBackend.listPublishersForUser(
+              adminUser.userId,
+            )).publishers!.map((p) => p.publisherId),
+            contains('verified.com'),
+          );
+          expect(
+            (await publisherBackend.listPublishersForUser(
+              otherUser.userId,
+            )).publishers!.map((p) => p.publisherId),
+            contains('verified.com'),
+          );
+
+          final client = await createFakeAuthPubApiClient(
+            email: adminAtPubDevEmail,
+          );
+          final rs = await client.deletePublisher('verified.com');
+          expect(json.fuse(utf8).decode(rs), {'status': 'OK'});
+
+          // Publisher should be gone from Datastore, SQL, and caches.
+          expect(
+            await publisherBackend.lookupPublisher('verified.com'),
+            isNull,
+          );
+          await expectPublisherInSqlMatchesDatastore('verified.com');
+          expect(
+            (await publisherBackend.listPublishers()).publishers!.map(
+              (p) => p.publisherId,
+            ),
+            isNot(contains('verified.com')),
+          );
+          expect(
+            (await publisherBackend.listPublishersForUser(
+              adminUser.userId,
+            )).publishers!.map((p) => p.publisherId),
+            isNot(contains('verified.com')),
+          );
+          expect(
+            (await publisherBackend.listPublishersForUser(
+              otherUser.userId,
+            )).publishers!.map((p) => p.publisherId),
+            isNot(contains('verified.com')),
+          );
+          await expectApiException(
+            client.publisherInfo('verified.com'),
+            status: 404,
+            code: 'NotFound',
+          );
+          await expectApiException(
+            client.deletePublisher('verified.com'),
+            status: 404,
+            code: 'NotFound',
+          );
+
+          // Audit log record should be recorded for publisher and both members.
+          final publisherAudit = await auditBackend.listRecordsForPublisher(
+            'verified.com',
+          );
+          expect(
+            publisherAudit.records.map((e) => e.summary),
+            contains('`admin@pub.dev` deleted publisher `verified.com`.'),
+          );
+          final adminAudit = await auditBackend.listRecordsForUserId(
+            adminUser.userId,
+          );
+          expect(
+            adminAudit.records.map((e) => e.summary),
+            contains('`admin@pub.dev` deleted publisher `verified.com`.'),
+          );
+          final otherAudit = await auditBackend.listRecordsForUserId(
+            otherUser.userId,
+          );
+          expect(
+            otherAudit.records.map((e) => e.summary),
+            contains('`admin@pub.dev` deleted publisher `verified.com`.'),
+          );
+        },
+      );
+
+      testWithProfile(
+        're-registered publisher does not expose prior activity log',
+        testProfile: TestProfile(
+          generatedPackages: [],
+          publishers: [
+            TestPublisher(
+              name: 'verified.com',
+              members: [TestMember(email: 'admin@pub.dev', role: 'admin')],
+            ),
+          ],
+          defaultUser: 'admin@pub.dev',
+        ),
+        fn: () async {
+          final adminClient = await createFakeAuthPubApiClient(
+            email: adminAtPubDevEmail,
+          );
+          await adminClient.deletePublisher('verified.com');
+
+          final newOwnerClient = await createFakeAuthPubApiClient(
+            email: userAtPubDevEmail,
+            scopes: [webmasterScope],
+          );
+          await newOwnerClient.createPublisher('verified.com');
+          final newPublisher = (await publisherBackend.lookupPublisher(
+            'verified.com',
+          ))!;
+
+          final filteredAudit = await auditBackend.listRecordsForPublisher(
+            'verified.com',
+            publisherCreatedAt: newPublisher.createdAt,
+          );
+          expect(filteredAudit.records.map((e) => e.summary).toList(), [
+            '`user@pub.dev` created publisher `verified.com`.',
+          ]);
+        },
+      );
+    });
+
+    group('List publisher packages', () {
+      testWithProfile(
+        'empty publisher',
+        testProfile: TestProfile(
+          generatedPackages: [],
+          publishers: [
+            TestPublisher(
+              name: 'verified.com',
+              members: [TestMember(email: 'admin@pub.dev', role: 'admin')],
+            ),
+          ],
+          defaultUser: 'admin@pub.dev',
+        ),
+        fn: () async {
+          final (:packages, :hasMore) = await publisherBackend
+              .listPackagesForPublisher('verified.com');
+          expect(packages, isEmpty);
+          expect(hasMore, isFalse);
+        },
+      );
+
+      testWithProfile(
+        'sorted packages and limit cap',
+        testProfile: TestProfile(
+          generatedPackages: [
+            GeneratedTestPackage(name: 'pkg_c', publisher: 'example.com'),
+            GeneratedTestPackage(name: 'pkg_a', publisher: 'example.com'),
+            GeneratedTestPackage(name: 'pkg_b', publisher: 'example.com'),
+          ],
+          defaultUser: 'admin@pub.dev',
+        ),
+        fn: () async {
+          final all = await publisherBackend.listPackagesForPublisher(
+            'example.com',
+            limit: 3,
+          );
+          expect(all.packages.map((p) => p.name).toList(), [
+            'pkg_a',
+            'pkg_b',
+            'pkg_c',
+          ]);
+          expect(all.hasMore, isFalse);
+
+          final capped = await publisherBackend.listPackagesForPublisher(
+            'example.com',
+            limit: 2,
+          );
+          expect(capped.packages.map((p) => p.name).toList(), [
+            'pkg_a',
+            'pkg_b',
+          ]);
+          expect(capped.hasMore, isTrue);
         },
       );
     });

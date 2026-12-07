@@ -8,7 +8,8 @@ import 'package:_pub_shared/search/search_form.dart' show SearchForm;
 import 'package:_pub_shared/search/tags.dart';
 
 import '../../audit/models.dart';
-import '../../database/schema.dart' show PublisherRow, PublisherRowExt;
+import '../../database/schema.dart'
+    show PackageRow, PublisherRow, PublisherRowExt;
 import '../../frontend/templates/views/account/activity_log_table.dart';
 import '../../package/search_adapter.dart' show SearchResultPage;
 import '../../publisher/models.dart';
@@ -147,6 +148,8 @@ String renderPublisherPackagesPage({
 String renderPublisherAdminPage({
   required PublisherRow publisher,
   required List<api.PublisherMember> members,
+  required List<PackageRow> packages,
+  required bool hasMorePackages,
 }) {
   final tabs = <Tab>[
     _packagesLinkTab(publisher.publisherId),
@@ -157,6 +160,8 @@ String renderPublisherAdminPage({
       contentNode: publisherAdminPageNode(
         publisher: publisher,
         members: members,
+        packages: packages,
+        hasMorePackages: hasMorePackages,
       ),
     ),
     _activityLogLinkTab(publisher.publisherId),
